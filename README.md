@@ -49,29 +49,39 @@ folder of `.deb` and `.rpm` files.
 Needed once. The private key signs what everyone who uses these repositories will trust, so use a
 key made only for this, and keep it out of the repository.
 
-1. Under the repository's Settings, Pages, set the source to **GitHub Actions**. That makes an
-   environment named `github-pages`, which only `main` can use.
-2. Make the key, in a folder of its own:
+1. Turn on Pages, and make the environment that holds the key, which only `main` can use:
+
+   ```bash
+   gh api -X POST repos/darkn3rd/packages/pages -f build_type=workflow
+   gh api -X PUT repos/darkn3rd/packages/environments/github-pages -F "deployment_branch_policy[protected_branches]=false" -F "deployment_branch_policy[custom_branch_policies]=true"
+   gh api -X POST repos/darkn3rd/packages/environments/github-pages/deployment-branch-policies -f name=main
+   ```
+
+2. Make the key, in a folder of its own, and a copy of it:
 
    ```bash
    export GNUPGHOME="$(mktemp -d)"
    gpg --batch --passphrase "" --quick-generate-key "darkn3rd packages" rsa4096 sign 5y
+   gpg --armor --export-secret-keys > ~/darkn3rd-packages-private.asc
    ```
 
-3. Store it where the workflow can read it:
+3. Store it where the workflow can read it. The second command should list `GPG_PRIVATE_KEY`:
 
    ```bash
-   gpg --armor --export-secret-keys | gh secret set GPG_PRIVATE_KEY --env github-pages --repo darkn3rd/packages
+   gh secret set GPG_PRIVATE_KEY --env github-pages --repo darkn3rd/packages < ~/darkn3rd-packages-private.asc
+   gh secret list --env github-pages --repo darkn3rd/packages
    ```
 
-4. Save a copy offline, such as in a password manager. If it is lost, everyone has to install a new
-   key by hand.
+4. Save the copy offline, such as in a password manager. GitHub never shows it again, and if it is
+   lost, everyone has to install a new key by hand.
+
+5. Only then, delete the file and the folder:
 
    ```bash
-   gpg --armor --export-secret-keys > darkn3rd-packages-private.asc
+   rm ~/darkn3rd-packages-private.asc
+   gpgconf --kill all
+   rm -r "$GNUPGHOME"
    ```
-
-5. Once the copy is safe, delete that file and the folder: `rm -r "$GNUPGHOME"`.
 
 The key lasts 5 years. To extend it before then, import the copy, run
 `gpg --quick-set-expire FINGERPRINT 5y`, and repeat steps 3 and 4. People who already use the apt

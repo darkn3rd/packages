@@ -1,0 +1,82 @@
+# Publishes the newest packages from the repositories in sources to GitHub Pages, as signed apt
+# and dnf repositories. The .rpm files are signed and kept in this repository's release named
+# rpms, as dnf can fetch them from there; apt needs the .deb files on the site itself.
+name: publish
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "41 7 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: publish
+
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    # holds the signing key, and only lets main use it
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    permissions:
+      contents: write
+      id-token: write
+      pages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -yq --no-install-recommends apt-utils createrepo-c gnupg rpm
+
+      - name: Import the signing key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: gpg --batch --import <<<"$GPG_PRIVATE_KEY"
+
+      - name: Fetch the packages
+        run: scripts/fetch incoming
+
+      - name: Sign the new .rpm files and upload them
+        run: |
+          gh release view rpms >/dev/null 2>&1 ||
+            gh release create rpms --title "Signed RPMs" --notes "The packages that this site's dnf repository installs."
+          # take the copies that are already signed and published, as a second signature would differ
+          for file in incoming/*.rpm; do
+            [[ -e "$file" ]] || continue
+            name="$(basename "$file")"
+            if gh release view rpms --json assets --jq '.assets[].name' | grep -qxF "$name"; then
+              gh release download rpms --pattern "$name" --dir incoming --clobber
+            fi
+          done
+          scripts/sign-rpms incoming
+          for file in incoming/*.rpm; do
+            [[ -e "$file" ]] || continue
+            name="$(basename "$file")"
+            gh release view rpms --json assets --jq '.assets[].name' | grep -qxF "$name" ||
+              gh release upload rpms "$file"
+          done
+
+      - name: Build the site
+        run: scripts/build-site incoming site
+
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: site
+          include-hidden-files: true
+
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
