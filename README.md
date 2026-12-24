@@ -3,8 +3,6 @@
 Signed apt and dnf repositories for Linux, for amd64 (x86_64) and arm64 (aarch64), published at
 <https://darkn3rd.github.io/packages>.
 
-**Not live yet:** the signing key has to be set up first, so the commands below do not work yet.
-
 | Package | What it is | Source |
 | --- | --- | --- |
 | `vagrant-rogue` | Vagrant with its own Ruby 4.0, in `/opt/vagrant`; installs `vagrant` | [darkn3rd/rogue](https://github.com/darkn3rd/rogue), an unofficial fork of [hashicorp/vagrant](https://github.com/hashicorp/vagrant) |
@@ -28,6 +26,9 @@ Fedora, and AlmaLinux, Rocky Linux or RHEL 9 or newer:
 sudo curl -fsSL https://darkn3rd.github.io/packages/rpm/darkn3rd.repo -o /etc/yum.repos.d/darkn3rd.repo
 sudo dnf install vagrant-rogue
 ```
+
+dnf asks you to accept the signing key the first time. Its fingerprint is
+`E955 80C7 3C89 1147 99D2 BA82 367C E6EA 364C 9B8E`.
 
 ## How it is published
 
