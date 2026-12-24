@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Builds the site with a throwaway key, serves it, and installs vagrant-rogue from it with apt and
+# dnf in clean containers. Then changes the indexes and packages, which apt and dnf must refuse.
+#
+# Usage: scripts/test DIR [IMAGE ...]    (needs docker; DIR has the .deb and .rpm files)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export MSYS_NO_PATHCONV=1 # for Git Bash
+native() { if command -v cygpath >/dev/null; then cygpath -m "$1"; else (cd "$1" && pwd); fi; }
+packages="$(native "${1:?Usage: scripts/test DIR [IMAGE ...]}")"
+shift
+[[ $# -gt 0 ]] || set -- ubuntu:22.04 ubuntu:24.04 debian:12 debian:13 almalinux:9 almalinux:10 rockylinux/rockylinux:9 rockylinux/rockylinux:10 fedora:44 fedora:45
+id="packages-test-$$"
+trap 'docker rm -f "$id" >/dev/null 2>&1; docker network rm "$id" >/dev/null 2>&1; rm -rf "$logs"' EXIT
+logs="$(mktemp -d)"
+docker network create "$id" >/dev/null
+docker run -d --name "$id" --network "$id" --network-alias repo \
+  -v "$(native .):/repo:ro" -v "$packages:/packages:ro" ubuntu:24.04 sleep 1800 >/dev/null
+docker exec -e DEBIAN_FRONTEND=noninteractive "$id" bash -euc '
+  apt-get update -qq && apt-get install -yqq --no-install-recommends apt-utils createrepo-c gnupg python3 rpm >/dev/null
+  gpg --batch --quiet --passphrase "" --quick-generate-key "throwaway test key" rsa4096 sign 1d
+  mkdir /srv/www && cp -r /packages /srv/incoming
+  /repo/scripts/sign-rpms /srv/incoming
+  mkdir /srv/www/rpms && cp /srv/incoming/*.rpm /srv/www/rpms/ 2>/dev/null || true
+  SITE_URL=http://repo/good RPM_URL=http://repo/rpms /repo/scripts/build-site /srv/incoming /srv/www/good
+  # the same site with a changed index, and with changed packages under an unchanged index
+  cp -r /srv/www/good /srv/www/bad-index
+  sed -i "s/^Origin: .*/Origin: someone else/" /srv/www/bad-index/apt/dists/stable/InRelease
+  for f in /srv/www/bad-index/rpm/*/repodata/repomd.xml; do echo "<!-- changed -->" >>"$f"; done
+  cp -r /srv/www/good /srv/www/bad-package
+  if compgen -G "/srv/www/rpms/*.rpm" >/dev/null; then
+    # dnf: the index is right in both, but one has changed files and the other unsigned ones
+    cp -r /srv/www/rpms /srv/www/changed-rpms
+    for f in /srv/www/changed-rpms/*; do printf x | dd of="$f" bs=1 seek=5000000 conv=notrunc status=none; done
+    SITE_URL=http://repo/bad-package RPM_URL=http://repo/changed-rpms /repo/scripts/build-site /srv/incoming /srv/www/changed
+    rm -r /srv/www/bad-package/rpm && mv /srv/www/changed/rpm /srv/www/bad-package/
+    mkdir /srv/www/unsigned-rpms && cp /packages/*.rpm /srv/www/unsigned-rpms/
+    SITE_URL=http://repo/unsigned-package RPM_URL=http://repo/unsigned-rpms /repo/scripts/build-site /srv/www/unsigned-rpms /srv/www/unsigned-package
+  fi
+  for f in $(find /srv/www/bad-package/apt/pool -name "*.deb"); do printf x | dd of="$f" bs=1 seek=5000000 conv=notrunc status=none; done
+' || exit 1
+docker exec -d "$id" python3 -m http.server 80 --directory /srv/www
+docker exec "$id" python3 -c '
+import time, urllib.request
+for _ in range(60):
+    try: urllib.request.urlopen("http://localhost/good/key.asc"); break
+    except OSError: time.sleep(1)
+else: raise SystemExit("the test server did not start")'
+
+for image; do
+  docker run --rm --network "$id" "$image" bash -c '
+    say() { echo "$1 $(. /etc/os-release; echo "$PRETTY_NAME"): $2"; }
+    if command -v apt-get >/dev/null; then
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update -qq >/dev/null; apt-get install -yqq --no-install-recommends curl ca-certificates >/dev/null 2>&1
+      curl -fsS -o /usr/share/keyrings/darkn3rd.asc http://repo/good/key.asc
+      try() {
+        echo "deb [signed-by=/usr/share/keyrings/darkn3rd.asc] http://repo/$1/apt stable main" >/etc/apt/sources.list.d/darkn3rd.list
+        rm -rf /var/lib/apt/lists/repo_* /var/cache/apt/archives/vagrant*
+        { apt-get update && apt-get install -yq --no-install-recommends vagrant-rogue; } >/tmp/out 2>&1
+      }
+      remove() { apt-get purge -yq vagrant-rogue >/dev/null 2>&1; }
+      bad="bad-index bad-package"
+    else
+      try() {
+        curl -fsS http://repo/good/rpm/darkn3rd.repo | sed "s#repo/good/rpm#repo/$1/rpm#" >/etc/yum.repos.d/darkn3rd.repo
+        dnf clean all >/dev/null 2>&1; dnf install -y --setopt=install_weak_deps=False vagrant-rogue >/tmp/out 2>&1
+      }
+      remove() { dnf remove -yq vagrant-rogue >/dev/null 2>&1; }
+      bad="bad-index bad-package unsigned-package"
+    fi
+    for site in $bad; do
+      if try $site; then say FAIL "installed from $site"; remove; continue; fi
+      reason="$(grep -iE "BADSIG|sqv returned|hash sum|bad (pgp|gpg) signature|repomd.xml|checksum|not signed|signature" /tmp/out | head -1 | cut -c1-150)"
+      # any other failure, such as no connection, proves nothing
+      if [ -n "$reason" ]; then say ok "refused $site: $reason"; else say FAIL "$site, for another reason"; tail -15 /tmp/out; fi
+    done
+    if try good && vagrant --version | grep -q "Vagrant 2" && /opt/vagrant/embedded/bin/ruby -v | grep -q "ruby 4"; then
+      say ok "installed $(vagrant --version) from the signed repository"
+    else say FAIL install; tail -15 /tmp/out; fi
+  ' >"$logs/${image//[:\/]/-}" 2>&1 &
+done
+wait
+cat "$logs"/*
+! grep -q '^FAIL' "$logs"/*

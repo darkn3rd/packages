@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Signs each .rpm in DIR with the secret key in the GnuPG keyring, in place. A file that this key
+# already signed is left alone, as signing again would change it.
+#
+# Usage: scripts/sign-rpms DIR    (needs gpg and rpm)
+set -euo pipefail
+dir="${1:?Usage: scripts/sign-rpms DIR}"
+fingerprint="$(gpg --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')"
+[[ -n "$fingerprint" ]] || { echo "No secret key in the GnuPG keyring" >&2; exit 1; }
+
+# rpm checks signatures against its own database, so give it one with only this key
+db="$(mktemp -d)"
+trap 'rm -rf "$db"' EXIT
+gpg --armor --export "$fingerprint" >"$db/key.asc"
+rpmkeys --dbpath "$db" --import "$db/key.asc"
+
+shopt -s nullglob
+for file in "$dir"/*.rpm; do
+  if ! rpmkeys --dbpath "$db" --checksig "$file" | grep -q 'signatures OK'; then
+    # Ubuntu's rpm looks for gpg in the wrong place
+    rpmsign --define "__gpg $(command -v gpg)" --define "_gpg_name $fingerprint" --addsign "$file" >/dev/null
+  fi
+  rpmkeys --dbpath "$db" --checksig "$file"
+  rpmkeys --dbpath "$db" --checksig "$file" | grep -q 'signatures OK'
+done

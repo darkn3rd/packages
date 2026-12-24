@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Downloads the .deb and .rpm files from the newest releases of each repository in sources.
+#
+# Usage: scripts/fetch DIR        (needs gh, logged in)
+#   KEEP=3   how many releases with packages to take from each repository
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dir="${1:?Usage: scripts/fetch DIR}"
+keep="${KEEP:-3}"
+mkdir -p "$dir"
+
+while read -r repo; do
+  tags="$(gh api "repos/$repo/releases?per_page=100" --jq \
+    "[.[] | select(.draft | not) | select(any(.assets[]; .name | test(\"\\\\.(deb|rpm)$\")))][:$keep][].tag_name")"
+  [[ -n "$tags" ]] || { echo "$repo: no release has packages yet" >&2; continue; }
+  for tag in $tags; do
+    echo "$repo $tag"
+    gh release download "$tag" --repo "$repo" --dir "$dir" --pattern '*.deb' --pattern '*.rpm' --skip-existing
+  done
+done < <(grep -vE '^[[:space:]]*(#|$)' sources)
